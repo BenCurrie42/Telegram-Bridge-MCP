@@ -223,6 +223,7 @@ export const BUILT_IN_COMMANDS = [
   { command: "session", description: "Session recording controls" },
   { command: "voice", description: "Change the TTS voice" },
   { command: "version", description: "Show server version and build info" },
+  { command: "stop", description: "Exit the Telegram loop and return to terminal" },
   { command: "shutdown", description: "Shut down the MCP server" },
 ] as const;
 
@@ -296,6 +297,10 @@ export async function handleIfBuiltIn(update: Update): Promise<boolean> {
       }
       if (raw === "version") {
         await handleVersionCommand();
+        return true;
+      }
+      if (raw === "stop") {
+        handleStopCommand();
         return true;
       }
       if (raw === "shutdown") {
@@ -574,6 +579,36 @@ async function handleVersionCommand(): Promise<void> {
     const msg = await getApi().sendMessage(chatId, lines.join("\n"), { parse_mode: "Markdown" });
     markInternalMessage(msg.message_id);
   } catch { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// /stop — signals active session(s) to exit the dequeue loop
+// ---------------------------------------------------------------------------
+
+function handleStopCommand(): void {
+  const chatId = resolveChat();
+  const api = getApi();
+
+  // Send a visible confirmation so the operator knows the signal was received
+  if (typeof chatId === "number") {
+    void api.sendMessage(chatId, "⏹ Stop signal sent — returning to terminal.").then(
+      (msg) => markInternalMessage(msg.message_id),
+      () => { /* non-fatal */ },
+    );
+  }
+
+  // Deliver stop_requested to the governor, or broadcast if no governor
+  const sessions = listSessions();
+  if (sessions.length === 0) return;
+
+  const gSid = getGovernorSid();
+  if (gSid > 0 && sessions.some(s => s.sid === gSid)) {
+    deliverServiceMessage(gSid, "Stop requested by operator via /stop.", "stop_requested");
+  } else {
+    for (const s of sessions) {
+      deliverServiceMessage(s.sid, "Stop requested by operator via /stop.", "stop_requested");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

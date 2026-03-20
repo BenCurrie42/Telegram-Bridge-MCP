@@ -38,13 +38,26 @@ if (process.env.STT_HOST && !process.env.STT_HOST.startsWith("https://")) {
   process.stderr.write("[warn] STT_HOST is not using HTTPS — credentials and audio may be exposed in transit.\n");
 }
 
+// Install the outbound proxy before any API calls
+installOutboundProxy(createOutboundProxy);
+
+// Apply session log config (wires up auto-dump if configured)
+applySessionLogConfig();
+
+// --- Transport setup ---
+
+const httpPort = process.env.MCP_HTTP_PORT ? parseInt(process.env.MCP_HTTP_PORT, 10) : undefined;
+
 let _shuttingDown = false;
+let _httpServer: import("http").Server | undefined;
+
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
     process.stderr.write(`[shutdown] received ${sig}\n`);
     if (_shuttingDown) return;
     _shuttingDown = true;
     stopPoller();
+    _httpServer?.close();
     const shutdownSequence = (async () => {
       // Wait for the poll loop to finish (completes in-flight transcriptions)
       await waitForPollerExit();
@@ -65,20 +78,59 @@ for (const sig of ["SIGTERM", "SIGINT"] as const) {
   });
 }
 
-const server = createServer();
+if (httpPort) {
+  // HTTP mode — multiple agents connect to one shared server process.
+  // Each MCP client gets its own McpServer + transport instance; all share
+  // module-level singletons (session_manager, message_store, etc.).
+  const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+  const { createServer: createHttpServer } = await import("http");
+  const { randomUUID } = await import("crypto");
 
-// Install the outbound proxy before any API calls
-installOutboundProxy(createOutboundProxy);
+  type ActiveSession = { transport: InstanceType<typeof StreamableHTTPServerTransport> };
+  const sessions = new Map<string, ActiveSession>();
 
-// Apply session log config (wires up auto-dump if configured)
-applySessionLogConfig();
+  _httpServer = createHttpServer(async (req, res) => {
+    if (req.url !== "/mcp") {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+    const existing = sessionId ? sessions.get(sessionId) : undefined;
+    if (existing) {
+      await existing.transport.handleRequest(req, res);
+      return;
+    }
+    // New connection — create a dedicated McpServer + transport pair.
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (sid) => {
+        sessions.set(sid, { transport });
+        process.stderr.write(`[http] session initialized: ${sid} (total: ${sessions.size})\n`);
+      },
+      onsessionclosed: (sid) => {
+        sessions.delete(sid);
+        process.stderr.write(`[http] session closed: ${sid} (total: ${sessions.size})\n`);
+      },
+    });
+    const mcpServer = createServer();
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res);
+  });
 
-const transport = new StdioServerTransport();
+  _httpServer.listen(httpPort, "127.0.0.1", () => {
+    process.stderr.write(`[info] HTTP transport listening on http://127.0.0.1:${httpPort}/mcp\n`);
+  });
+} else {
+  // Stdio mode — default, backward-compatible with /telegram skill and .mcp.json.
+  const server = createServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
 
-await server.connect(transport);
+// --- One-time startup tasks (same for both transport modes) ---
 
-// Register built-in commands and start the background poller after connecting.
-// Both are best-effort — don't block startup.
+// Register built-in commands — best-effort, don't block startup.
 void (async () => {
   const chatId = resolveChat();
   if (typeof chatId !== "number") return;

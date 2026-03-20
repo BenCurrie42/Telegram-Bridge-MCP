@@ -200,6 +200,19 @@ export function register(server: McpServer) {
           pending: 0,
         };
         if (discarded > 0) res.discarded = discarded;
+
+        // Send a greeting for the first/only session
+        if (isFirstSession) {
+          const _greeting = await Promise.resolve(
+            runInSessionContext(session.sid, () =>
+              getApi().sendMessage(chatId, "Hi 👋"),
+            ),
+          ).catch(() => undefined);
+          if (_greeting?.message_id !== undefined) {
+            trackMessageOwner(_greeting.message_id, session.sid);
+          }
+        }
+
         if (session.sessionsActive > 1) {
           const allSessions = listSessions();
           res.fellow_sessions = allSessions.filter(s => s.sid !== session.sid);

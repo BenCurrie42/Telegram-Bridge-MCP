@@ -36,7 +36,19 @@ Return to VS Code chat only if the operator explicitly exits the loop or Telegra
 2. update arrives → handle it, reply in Telegram
 3. timed_out → call dequeue_update again (stay in loop)
 4. error → report in Telegram, then call dequeue_update again
+5. stop_requested service event → exit the loop (see below)
 ```
+
+## /stop — Exiting the Loop
+
+When `dequeue_update` returns a service event with `event_type: "stop_requested"`:
+
+1. Cancel any active animation
+2. Send a brief farewell: "Back at the terminal — see you next time."
+3. Call `close_session`
+4. **Stop calling `dequeue_update`** — return to the terminal
+
+Do not restart the loop, recover, or re-announce after a `stop_requested` event.
 
 Do not restart, shut down, re-bootstrap, or re-announce the session just because the operator says "resume the loop" or "stay in the loop." That means: call `dequeue_update` again.
 

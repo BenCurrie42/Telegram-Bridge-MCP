@@ -139,12 +139,13 @@ For the full keyboard interaction taxonomy — when to use `send_message` vs `se
 
 ## Tool usage: `set_commands` and slash-command handling
 
-The server registers four built-in commands (`/session`, `/voice`, `/version`, `/shutdown`) automatically on startup. These are always present in the Telegram `/` autocomplete menu.
+The server registers five built-in commands (`/session`, `/voice`, `/version`, `/stop`, `/shutdown`) automatically on startup. These are always present in the Telegram `/` autocomplete menu.
 
 Agents **should not** register additional slash commands by default. The built-in set covers the essential operations:
 - `/session` — session recording controls (mode switch, dump)
 - `/voice` — TTS voice picker (wizard-style panel)
 - `/version` — server version and build info
+- `/stop` — exit the Telegram loop and return to terminal (does not shut down the server)
 - `/shutdown` — clean server shutdown with auto-restart
 
 If a workflow genuinely needs a custom command (rare), use `set_commands` to add it. Built-in commands are always preserved — passing `[]` clears only agent-registered commands.
@@ -488,6 +489,21 @@ After the server has restarted (whether from `shutdown`, a crash, or an external
 2. Drain stale messages: call `dequeue_update(timeout: 0)` in a loop until `pending == 0`
 3. Send a "back online" message via `notify` describing what changed
 4. Return to `dequeue_update` loop
+
+---
+
+## /stop — operator-initiated loop exit
+
+The `/stop` Telegram command lets the operator signal that they are back at the terminal and want the agent to exit the Telegram loop without shutting down the server.
+
+When `dequeue_update` returns a `service_message` event with `event_type: "stop_requested"`:
+
+1. **Cancel any active animation.**
+2. **Send a brief farewell:** "Back at the terminal — see you next time."
+3. **Call `close_session`** to clean up the session.
+4. **Stop calling `dequeue_update`** — return to the terminal (Claude Code chat).
+
+Do not restart the loop, recover the session, or re-announce after a `stop_requested` event.
 
 ---
 
