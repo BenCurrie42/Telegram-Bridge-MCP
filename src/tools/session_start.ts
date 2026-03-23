@@ -4,15 +4,18 @@ import { getApi, toResult, toError, resolveChat } from "../telegram.js";
 import { markdownToV2 } from "../markdown.js";
 import type { TimelineEvent } from "../message-store.js";
 import { dequeue, registerCallbackHook, clearCallbackHook } from "../message-store.js";
-import { createSession, closeSession, setActiveSession, listSessions, activeSessionCount, getAvailableColors, COLOR_PALETTE } from "../session-manager.js";
-import { createSessionQueue, removeSessionQueue, deliverServiceMessage, trackMessageOwner } from "../session-queue.js";
+import { createSession, closeSession, setActiveSession, listSessions, activeSessionCount, getSession, getAvailableColors, COLOR_PALETTE, setSessionAnnouncementMessage, getSessionAnnouncementMessage } from "../session-manager.js";
+import { createSessionQueue, removeSessionQueue, deliverServiceMessage, trackMessageOwner, drainQueue } from "../session-queue.js";
 import { setGovernorSid, getGovernorSid } from "../routing-mode.js";
 import { runInSessionContext } from "../session-context.js";
 import { refreshGovernorCommand } from "../built-in-commands.js";
+import { startPoller, isPollerRunning } from "../poller.js";
 
 const APPROVAL_TIMEOUT_MS = 60_000;
 const APPROVAL_NO = "approve_no";
 const APPROVE_PREFIX = "approve_";
+const RECONNECT_YES = "reconnect_yes";
+const RECONNECT_NO = "reconnect_no";
 
 /**
  * Send an operator approval prompt for a new session. The prompt shows
@@ -87,10 +90,63 @@ async function requestApproval(
   return decision;
 }
 
+/**
+ * Show a simple Approve/Deny dialog for a session reconnect request.
+ * Returns true if the operator approves, false on denial or timeout.
+ */
+async function requestReconnectApproval(chatId: number, name: string): Promise<boolean> {
+  const text = `🤖 *Session reconnecting:* ${markdownToV2(name)}\nAuthorize re\\-entry?`;
+  const sent = await getApi().sendMessage(chatId, text, {
+    parse_mode: "MarkdownV2",
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "✅ Approve", callback_data: RECONNECT_YES, style: "primary" },
+          { text: "⛔ Deny", callback_data: RECONNECT_NO, style: "danger" },
+        ],
+      ],
+    },
+  } as Record<string, unknown>);
+  const msgId: number = sent.message_id;
+
+  const approved = await new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      clearCallbackHook(msgId);
+      resolve(false);
+    }, APPROVAL_TIMEOUT_MS);
+
+    registerCallbackHook(msgId, (evt: TimelineEvent) => {
+      clearTimeout(timer);
+      const data: string = evt.content.data ?? "";
+      const qid = evt.content.qid;
+      if (qid) getApi().answerCallbackQuery(qid).catch(() => {});
+      resolve(data === RECONNECT_YES);
+    });
+  });
+
+  if (approved) {
+    await getApi().deleteMessage(chatId, msgId).catch(() => {});
+  } else {
+    await getApi()
+      .editMessageText(
+        chatId,
+        msgId,
+        `🤖 *Session reconnect denied:* ${markdownToV2(name)} ✗`,
+        { parse_mode: "MarkdownV2", reply_markup: { inline_keyboard: [] } },
+      )
+      .catch(() => {});
+  }
+
+  return approved;
+}
+
 const DESCRIPTION =
   "Call once at the start of every session. Creates a session " +
   "with a unique ID and PIN, and auto-drains any pending messages " +
   "from a previous session. " +
+  "If you lost your PIN (context loss, crash), call with reconnect: true " +
+  "and the same name to trigger an operator re-authorization dialog; on " +
+  "approval the same SID and PIN are returned. " +
   "Returns { sid, pin, sessions_active, action, pending } so " +
   "the agent knows its identity and how to proceed. " +
   "Call after get_agent_guide and get_me during session setup.";
@@ -112,8 +168,10 @@ export function register(server: McpServer) {
           .boolean()
           .default(false)
           .describe(
-            "Set to true when reconnecting after a server restart. " +
-            "Sends 'reconnected' messaging instead of 'joined' to the operator and fellow sessions.",
+            "Set to true after losing your PIN (context loss, crash, etc.) to request " +
+            "operator re-authorization. If a session with the same name already exists, " +
+            "shows a simple Approve/Deny dialog; on approval returns the same SID and PIN. " +
+            "Also sends 'reconnected' instead of 'joined' messaging on a fresh session start.",
           ),
         color: z
           .string()
@@ -159,11 +217,104 @@ export function register(server: McpServer) {
           s => s.name.toLowerCase() === effectiveName.toLowerCase(),
         );
         if (existing) {
+          if (reconnect) {
+            // Reconnect flow: show simple Approve/Deny dialog (not color-picker)
+            const approved = await runInSessionContext(0, () =>
+              requestReconnectApproval(chatId, existing.name),
+            );
+            if (!approved) {
+              return toError({
+                code: "SESSION_DENIED",
+                message: `Session reconnect for "${existing.name}" was denied by the operator.`,
+              });
+            }
+            // Get full session object (listSessions omits PIN)
+            const fullSession = getSession(existing.sid);
+            if (!fullSession) {
+              return toError({
+                code: "SESSION_NOT_FOUND",
+                message:
+                  `Session "${existing.name}" (SID ${existing.sid}) disappeared unexpectedly.`,
+              });
+            }
+            // Reset health markers and drain stale events from the queue
+            fullSession.lastPollAt = undefined;
+            fullSession.healthy = true;
+            drainQueue(existing.sid);
+            setActiveSession(existing.sid);
+
+            // Deliver service messages
+            const allSessions = listSessions();
+            const reconSessActive = activeSessionCount();
+            if (allSessions.length === 1) {
+              deliverServiceMessage(
+                existing.sid,
+                `Reconnect authorized. You are SID ${existing.sid}. ` +
+                  `You are the only active session.`,
+                "session_orientation",
+                { sid: existing.sid, name: existing.name },
+              );
+            } else {
+              const governorSid = getGovernorSid();
+              const governorSession = allSessions.find(s => s.sid === governorSid);
+              const governorLabel = governorSession
+                ? `'${governorSession.name}' (SID ${governorSid})`
+                : `SID ${governorSid}`;
+              for (const fellow of allSessions.filter(s => s.sid !== existing.sid)) {
+                const isGovernorFellow = fellow.sid === governorSid;
+                const governorNote = isGovernorFellow
+                  ? "You are the governor — ambiguous messages will be routed to you."
+                  : `Ambiguous messages go to ${governorLabel}.`;
+                deliverServiceMessage(
+                  fellow.sid,
+                  `Session '${existing.name}' (SID ${existing.sid}) has reconnected. ` +
+                    governorNote,
+                  "session_joined",
+                  {
+                    sid: existing.sid,
+                    name: existing.name,
+                    governor_sid: governorSid,
+                    reconnect: true,
+                  },
+                );
+              }
+              const isGovernorReconnect = existing.sid === governorSid;
+              const roleNote = isGovernorReconnect
+                ? `You are the governor (SID ${existing.sid}). ` +
+                  `Ambiguous messages will be routed to you. ` +
+                  `Call get_agent_guide for trust and routing guidance.`
+                : `You are SID ${existing.sid}. ${governorLabel} is your first escalation ` +
+                  `point. Ambiguous messages go to them. ` +
+                  `Call get_agent_guide for trust and routing guidance.`;
+              deliverServiceMessage(
+                existing.sid,
+                `Reconnect authorized. Session state preserved. ${roleNote}`,
+                "session_orientation",
+                { sid: existing.sid, name: existing.name, governor_sid: governorSid },
+              );
+            }
+
+            void refreshGovernorCommand();
+            return toResult({
+              sid: fullSession.sid,
+              pin: fullSession.pin,
+              sessions_active: reconSessActive,
+              action: "reconnected",
+              pending: 0,
+              profile_hint: "Call load_profile(key) to restore saved session configuration.",
+              instructions: "You reconnected after a gap. "
+                + "Call get_chat_history to check for messages you may have missed. "
+                + "Re-save your SID and PIN to session memory if needed.",
+            });
+          }
+
           return toError({
             code: "NAME_CONFLICT",
             message:
               `A session named "${existing.name}" already exists (SID ${existing.sid}). ` +
-              `Choose a different name, or resume your existing session with dequeue_update(sid=${existing.sid}).`,
+              `If you still have the PIN, resume with dequeue_update(identity: [${existing.sid}, <pin>]). ` +
+              `To start a new session, choose a different name. ` +
+              `To reclaim this session, call session_start again with reconnect: true.`,
           });
         }
       }
@@ -186,6 +337,7 @@ export function register(server: McpServer) {
       const session = createSession(effectiveName, chosenColor);
       createSessionQueue(session.sid);
       setActiveSession(session.sid);
+      if (!isPollerRunning()) startPoller();
 
       try {
         // Auto-drain any pending messages (always start fresh)
@@ -198,28 +350,42 @@ export function register(server: McpServer) {
           sessions_active: session.sessionsActive,
           action: reconnect ? "reconnected" : "fresh",
           pending: 0,
+          profile_hint: "Call load_profile(key) to restore saved session configuration.",
+          instructions: "IMPORTANT: Save your SID and PIN to session memory NOW. "
+            + "You will need them to reconnect after context compaction. "
+            + "On reconnect, call get_chat_history to recover any messages missed during the gap.",
         };
         if (discarded > 0) res.discarded = discarded;
-
-        // Send a greeting for the first/only session
         if (isFirstSession) {
-          const _greeting = await Promise.resolve(
+          // Send visible announcement with name tag — same format as 2nd+ sessions.
+          // buildHeader() intentionally skips single-session mode; compose inline.
+          const _announcement = await Promise.resolve(
             runInSessionContext(session.sid, () =>
-              getApi().sendMessage(chatId, "Hi 👋"),
+              getApi().sendMessage(chatId, `${session.color} 🤖 ${effectiveName}\nSession ${session.sid} — 🟢 Online`),
             ),
           ).catch(() => undefined);
-          if (_greeting?.message_id !== undefined) {
-            trackMessageOwner(_greeting.message_id, session.sid);
+          const announcementMsgId = _announcement?.message_id;
+          if (announcementMsgId !== undefined) {
+            trackMessageOwner(announcementMsgId, session.sid);
+            setSessionAnnouncementMessage(session.sid, announcementMsgId);
+            // Do NOT pin yet — defer until a second session joins
           }
-        }
-
-        if (session.sessionsActive > 1) {
+          deliverServiceMessage(
+            session.sid,
+            `You are SID ${session.sid}. You are the only active session.`,
+            "session_orientation",
+            { sid: session.sid, name: effectiveName, ...(announcementMsgId !== undefined && { announcement_message_id: announcementMsgId }) },
+          );
+        } else if (session.sessionsActive > 1) {
           const allSessions = listSessions();
           res.fellow_sessions = allSessions.filter(s => s.sid !== session.sid);
           if (session.sessionsActive === 2) {
-            // Auto-activate governor: lowest-SID session (the first one) becomes governor
-            const lowestSid = Math.min(...allSessions.map(s => s.sid));
-            setGovernorSid(lowestSid);
+            // Reconnecting sessions take the governor seat (resuming a prior role).
+            // Fresh joiners use lowest-SID heuristic (original session is the anchor).
+            const governorSid = reconnect
+              ? session.sid
+              : Math.min(...allSessions.map(s => s.sid));
+            setGovernorSid(governorSid);
           }
 
           // Broadcast a visible announcement via the outbound proxy so the
@@ -234,6 +400,17 @@ export function register(server: McpServer) {
           const announcementMsgId = _announcement?.message_id;
           if (announcementMsgId !== undefined) {
             trackMessageOwner(announcementMsgId, session.sid);
+            setSessionAnnouncementMessage(session.sid, announcementMsgId);
+            // When second session joins, retroactively pin the first session's announcement
+            if (session.sessionsActive === 2) {
+              for (const fellow of allSessions.filter(s => s.sid !== session.sid)) {
+                const fellowAnnouncement = getSessionAnnouncementMessage(fellow.sid);
+                if (fellowAnnouncement !== undefined) {
+                  getApi().pinChatMessage(chatId, fellowAnnouncement, { disable_notification: true }).catch(() => {});
+                }
+              }
+            }
+            getApi().pinChatMessage(chatId, announcementMsgId, { disable_notification: true }).catch(() => {});
           }
 
           // Notify existing sessions and the new session of the join event

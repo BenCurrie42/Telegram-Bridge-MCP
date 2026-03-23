@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   getActiveSession: vi.fn(),
   setActiveSession: vi.fn(),
   listSessions: vi.fn().mockReturnValue([]),
+  getSessionAnnouncementMessage: vi.fn().mockReturnValue(undefined),
   revokeAllForSession: vi.fn(),
   getGovernorSid: vi.fn(),
   setGovernorSid: vi.fn(),
@@ -18,7 +19,11 @@ const mocks = vi.hoisted(() => ({
   routeToSession: vi.fn(),
   replaceSessionCallbackHooks: vi.fn(),
   answerCallbackQuery: vi.fn(),
+  unpinChatMessage: vi.fn().mockResolvedValue(undefined),
   resolveChat: vi.fn().mockReturnValue(1001),
+  stopPoller: vi.fn(),
+  activeSessionCount: vi.fn().mockReturnValue(0),
+  clearSessionReminders: vi.fn(),
 }));
 
 vi.mock("../session-manager.js", () => ({
@@ -28,6 +33,8 @@ vi.mock("../session-manager.js", () => ({
   getActiveSession: mocks.getActiveSession,
   setActiveSession: mocks.setActiveSession,
   listSessions: mocks.listSessions,
+  activeSessionCount: () => mocks.activeSessionCount(),
+  getSessionAnnouncementMessage: (...args: unknown[]) => mocks.getSessionAnnouncementMessage(...args),
 }));
 
 vi.mock("../session-queue.js", () => ({
@@ -64,8 +71,19 @@ vi.mock("../telegram.js", async (importOriginal) => {
     sendServiceMessage: (...args: unknown[]) =>
       mocks.sendServiceMessage(...args),
     resolveChat: () => mocks.resolveChat(),
+    getApi: () => ({
+      unpinChatMessage: mocks.unpinChatMessage,
+    }),
   };
 });
+
+vi.mock("../poller.js", () => ({
+  stopPoller: (...args: unknown[]) => mocks.stopPoller(...args),
+}));
+
+vi.mock("../reminder-state.js", () => ({
+  clearSessionReminders: (...args: unknown[]) => mocks.clearSessionReminders(...args),
+}));
 
 import { register } from "./close_session.js";
 
@@ -78,6 +96,7 @@ describe("close_session tool", () => {
     mocks.closeSession.mockReturnValue(true);
     mocks.getGovernorSid.mockReturnValue(0);
     mocks.listSessions.mockReturnValue([]);
+    mocks.activeSessionCount.mockReturnValue(0);
     mocks.sendServiceMessage.mockResolvedValue(undefined);
     mocks.getSession.mockReturnValue({ identity: [1, 123456], name: "Alpha", createdAt: "2026-03-17" });
     mocks.drainQueue.mockReturnValue([]);
@@ -294,6 +313,33 @@ describe("close_session tool", () => {
     );
   });
 
+  it("unpins remaining session announcement when closing from 2 to 1 sessions", async () => {
+    mocks.getGovernorSid.mockReturnValue(0);
+    mocks.listSessions.mockReturnValue([
+      { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+    ]);
+    // First call: closing session has no announcement; second call: remaining session has msg 88
+    mocks.getSessionAnnouncementMessage
+      .mockReturnValueOnce(undefined)
+      .mockReturnValueOnce(88);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.unpinChatMessage).toHaveBeenCalledWith(1001, 88);
+  });
+
+  it("does not unpin remaining session announcement when none is stored", async () => {
+    mocks.getGovernorSid.mockReturnValue(0);
+    mocks.listSessions.mockReturnValue([
+      { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+    ]);
+    mocks.getSessionAnnouncementMessage.mockReturnValue(undefined);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.unpinChatMessage).not.toHaveBeenCalled();
+  });
+
   it("does not deliver DM notification when last session closes", async () => {
     mocks.getGovernorSid.mockReturnValue(0);
     mocks.listSessions.mockReturnValue([]);
@@ -498,4 +544,80 @@ describe("close_session tool", () => {
     expect(result.closed).toBe(false);
     expect(mocks.drainQueue).not.toHaveBeenCalled();
   });
+
+  // =========================================================================
+  // Unpin announcement message on close (task 022)
+  // =========================================================================
+
+  it("unpins the announcement message when one is stored for the session", async () => {
+    mocks.getSessionAnnouncementMessage.mockReturnValue(77);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.unpinChatMessage).toHaveBeenCalledWith(1001, 77);
+  });
+
+  it("does not call unpinChatMessage when no announcement message is stored", async () => {
+    mocks.getSessionAnnouncementMessage.mockReturnValue(undefined);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.unpinChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not unpin when resolveChat returns a non-number", async () => {
+    mocks.getSessionAnnouncementMessage.mockReturnValue(77);
+    mocks.resolveChat.mockReturnValue({ code: "UNAUTHORIZED_CHAT", message: "no chat" } as never);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.unpinChatMessage).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // Lazy poller lifecycle (task 055)
+  // =========================================================================
+
+  it("stops poller when last session closes", async () => {
+    mocks.listSessions.mockReturnValue([]);
+    mocks.activeSessionCount.mockReturnValue(0);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.stopPoller).toHaveBeenCalledOnce();
+  });
+
+  it("does not stop poller when sessions remain after close", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 2, name: "Worker", createdAt: "2026-03-22" }]);
+    mocks.activeSessionCount.mockReturnValue(1);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.stopPoller).not.toHaveBeenCalled();
+  });
+
+  it("does not stop poller when multiple sessions remain", async () => {
+    mocks.listSessions.mockReturnValue([
+      { sid: 2, name: "Worker", createdAt: "2026-03-22" },
+      { sid: 3, name: "Scout", createdAt: "2026-03-22" },
+    ]);
+    mocks.activeSessionCount.mockReturnValue(2);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.stopPoller).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // Reminder cleanup on session close
+  // =========================================================================
+
+  it("clears session reminders on close", async () => {
+    mocks.listSessions.mockReturnValue([]);
+
+    await call({ identity: [1, 123456] });
+
+    expect(mocks.clearSessionReminders).toHaveBeenCalledWith(1);
+  });
 });
+

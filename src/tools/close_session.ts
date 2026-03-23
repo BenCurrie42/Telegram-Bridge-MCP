@@ -1,12 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getApi, toResult, toError, sendServiceMessage, resolveChat } from "../telegram.js";
-import { closeSession, getSession, getActiveSession, setActiveSession, listSessions } from "../session-manager.js";
+import { closeSession, getSession, getActiveSession, setActiveSession, listSessions, activeSessionCount, getSessionAnnouncementMessage } from "../session-manager.js";
 import { removeSessionQueue, drainQueue, deliverDirectMessage, deliverServiceMessage, routeToSession } from "../session-queue.js";
 import { revokeAllForSession } from "../dm-permissions.js";
 import { getGovernorSid, setGovernorSid } from "../routing-mode.js";
 import { requireAuth } from "../session-gate.js";
 import { replaceSessionCallbackHooks } from "../message-store.js";
 import { dlog } from "../debug-log.js";
+import { stopPoller } from "../poller.js";
+import { clearSessionReminders } from "../reminder-state.js";
 import { IDENTITY_SCHEMA } from "./identity-schema.js";
 import { refreshGovernorCommand } from "../built-in-commands.js";
 
@@ -32,6 +34,7 @@ export function register(server: McpServer) {
       // Capture session name before closing (used in notifications)
       const sessionInfo = getSession(sid);
       const sessionName = sessionInfo?.name || `Session ${sid}`;
+      const announcementMsgId = getSessionAnnouncementMessage(sid);
 
       const closed = closeSession(sid);
       if (!closed) return toResult({ closed: false, sid });
@@ -40,6 +43,7 @@ export function register(server: McpServer) {
       const orphaned = drainQueue(sid);
 
       removeSessionQueue(sid);
+      clearSessionReminders(sid);
       revokeAllForSession(sid);
       if (getActiveSession() === sid) setActiveSession(0);
 
@@ -49,10 +53,26 @@ export function register(server: McpServer) {
       // Always notify the operator that this session disconnected
       sendServiceMessage(`🤖 ${sessionName} has disconnected.`).catch(() => {});
 
+      // Unpin the session's announcement message, if one was pinned
+      if (announcementMsgId !== undefined) {
+        const chatId = resolveChat();
+        if (typeof chatId === "number") {
+          getApi().unpinChatMessage(chatId, announcementMsgId).catch(() => {});
+        }
+      }
+
       if (remaining.length === 1) {
         // 2 → 1: single-session mode restored — always reset routing
         const last = remaining[0];
         setGovernorSid(0);
+        // Unpin the remaining session's announcement (back to single-session, no need for pins)
+        const lastAnnouncement = getSessionAnnouncementMessage(last.sid);
+        if (lastAnnouncement !== undefined) {
+          const chatId = resolveChat();
+          if (typeof chatId === "number") {
+            getApi().unpinChatMessage(chatId, lastAnnouncement).catch(() => {});
+          }
+        }
         sendServiceMessage(
           wasGovernor
             ? "⚠️ Governor session closed. Single-session mode restored."
@@ -137,6 +157,7 @@ export function register(server: McpServer) {
         }
       });
 
+      if (activeSessionCount() === 0) stopPoller();
       void refreshGovernorCommand();
       return toResult({ closed: true, sid });
     },

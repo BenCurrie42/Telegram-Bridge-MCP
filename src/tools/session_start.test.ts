@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   editMessageText: vi.fn().mockResolvedValue(undefined),
   deleteMessage: vi.fn().mockResolvedValue(undefined),
   answerCallbackQuery: vi.fn().mockResolvedValue(true),
+  pinChatMessage: vi.fn().mockResolvedValue(undefined),
   pendingCount: vi.fn(),
   dequeue: vi.fn(),
   createSession: vi.fn(),
@@ -13,14 +14,20 @@ const mocks = vi.hoisted(() => ({
   setActiveSession: vi.fn(),
   listSessions: vi.fn().mockReturnValue([]),
   activeSessionCount: vi.fn().mockReturnValue(0),
+  getSession: vi.fn(),
   getAvailableColors: vi.fn().mockReturnValue(["🟦", "🟩", "🟨", "🟧", "🟥", "🟪"]),
   setGovernorSid: vi.fn(),
   getGovernorSid: vi.fn().mockReturnValue(0),
   deliverServiceMessage: vi.fn(),
   trackMessageOwner: vi.fn(),
+  drainQueue: vi.fn().mockReturnValue([]),
+  setSessionAnnouncementMessage: vi.fn(),
+  getSessionAnnouncementMessage: vi.fn().mockReturnValue(undefined),
   resolveChat: vi.fn(() => 42 as number),
   registerCallbackHook: vi.fn(),
   clearCallbackHook: vi.fn(),
+  startPoller: vi.fn(),
+  isPollerRunning: vi.fn().mockReturnValue(false),
 }));
 
 vi.mock("../telegram.js", async (importActual) => {
@@ -32,6 +39,7 @@ vi.mock("../telegram.js", async (importActual) => {
       editMessageText: mocks.editMessageText,
       deleteMessage: mocks.deleteMessage,
       answerCallbackQuery: mocks.answerCallbackQuery,
+      pinChatMessage: mocks.pinChatMessage,
     }),
     resolveChat: () => mocks.resolveChat(),
   };
@@ -51,8 +59,11 @@ vi.mock("../session-manager.js", () => ({
   setActiveSession: mocks.setActiveSession,
   listSessions: mocks.listSessions,
   activeSessionCount: () => mocks.activeSessionCount(),
+  getSession: mocks.getSession,
   getAvailableColors: mocks.getAvailableColors,
   COLOR_PALETTE: ["🟦", "🟩", "🟨", "🟧", "🟥", "🟪"],
+  setSessionAnnouncementMessage: mocks.setSessionAnnouncementMessage,
+  getSessionAnnouncementMessage: mocks.getSessionAnnouncementMessage,
 }));
 
 vi.mock("../routing-mode.js", () => ({
@@ -70,6 +81,12 @@ vi.mock("../session-queue.js", () => ({
   removeSessionQueue: vi.fn(),
   deliverServiceMessage: mocks.deliverServiceMessage,
   trackMessageOwner: mocks.trackMessageOwner,
+  drainQueue: mocks.drainQueue,
+}));
+
+vi.mock("../poller.js", () => ({
+  startPoller: (...args: unknown[]) => mocks.startPoller(...args),
+  isPollerRunning: () => mocks.isPollerRunning(),
 }));
 
 import { register } from "./session_start.js";
@@ -83,10 +100,12 @@ describe("session_start tool", () => {
     mocks.answerCallbackQuery.mockResolvedValue(true);
     mocks.activeSessionCount.mockReturnValue(0);
     mocks.listSessions.mockReturnValue([]);
+    mocks.isPollerRunning.mockReturnValue(false);
     mocks.createSession.mockReturnValue({
       sid: 1,
       pin: 123456,
       name: "Primary",
+      color: "🟦",
       sessionsActive: 1,
     });
     const server = createMockServer();
@@ -111,6 +130,8 @@ describe("session_start tool", () => {
       action: "fresh",
       pending: 0,
       discarded: 3,
+      profile_hint: "Call load_profile(key) to restore saved session configuration.",
+      instructions: expect.any(String),
     });
   });
 
@@ -125,6 +146,8 @@ describe("session_start tool", () => {
       sessions_active: 1,
       action: "fresh",
       pending: 0,
+      profile_hint: "Call load_profile(key) to restore saved session configuration.",
+      instructions: expect.any(String),
     });
   });
 
@@ -429,6 +452,30 @@ describe("session_start tool", () => {
     expect(mocks.setGovernorSid).not.toHaveBeenCalled();
   });
 
+  it("assigns reconnecting session as governor when second session reconnects", async () => {
+    // Reproduces the live bug: Overseer (SID 1) left, Worker (SID 2) survived,
+    // Overseer reconnects as SID 3. Without the fix, SID 2 (lowest) becomes governor
+    // and the Overseer is deaf to ambiguous messages.
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.createSession.mockReturnValue({ sid: 3, pin: 300003, name: "Overseer", sessionsActive: 2 });
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 2, name: "Worker", createdAt: "2026-03-17" }])
+      .mockReturnValue([
+        { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+        { sid: 3, name: "Overseer", createdAt: "2026-03-17" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 50 });
+
+    await call({ name: "Overseer", reconnect: true });
+
+    // Reconnecting session (SID 3) should be governor, NOT surviving SID 2
+    expect(mocks.setGovernorSid).toHaveBeenCalledWith(3);
+  });
+
   // =========================================================================
   // Approval gate
   // =========================================================================
@@ -436,7 +483,7 @@ describe("session_start tool", () => {
   it("first session is auto-approved without operator interaction", async () => {
     mocks.pendingCount.mockReturnValue(0);
     mocks.activeSessionCount.mockReturnValue(0);
-    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", sessionsActive: 1 });
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
 
     const result = parseResult(await call({ name: "Primary" }));
 
@@ -447,7 +494,7 @@ describe("session_start tool", () => {
   it("first session defaults name to 'Primary' when none provided", async () => {
     mocks.pendingCount.mockReturnValue(0);
     mocks.activeSessionCount.mockReturnValue(0);
-    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", sessionsActive: 1 });
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
 
     await call({});
 
@@ -661,14 +708,63 @@ describe("session_start tool", () => {
     expect(String(toNew![1])).toContain("SID 2");
   });
 
-  it("does not inject service messages when first session starts", async () => {
+  it("first session receives session_orientation service message", async () => {
     mocks.pendingCount.mockReturnValue(0);
     mocks.activeSessionCount.mockReturnValue(0);
-    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", sessionsActive: 1 });
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
 
     await call({});
 
-    expect(mocks.deliverServiceMessage).not.toHaveBeenCalled();
+    const calls = mocks.deliverServiceMessage.mock.calls;
+    const orientation = calls.find((c: unknown[]) => c[0] === 1 && c[2] === "session_orientation");
+    expect(orientation).toBeDefined();
+    expect(String(orientation![1])).toContain("SID 1");
+  });
+
+  // =========================================================================
+  // First session announcement (task 018)
+  // =========================================================================
+
+  it("first session sends online announcement to chat", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 42 });
+
+    await call({});
+
+    const announceCalls = mocks.sendMessage.mock.calls.filter(
+      (c: unknown[]) => String(c[1]).includes("🟢 Online"),
+    );
+    expect(announceCalls.length).toBeGreaterThanOrEqual(1);
+    const announceText = String(announceCalls[0][1]);
+    expect(announceText).toContain("Primary");
+    expect(announceText).toContain("🟦");
+  });
+
+  it("first session announcement is tracked with trackMessageOwner", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 55 });
+
+    await call({});
+
+    expect(mocks.trackMessageOwner).toHaveBeenCalledWith(55, 1);
+  });
+
+  it("first session session_orientation includes announcement_message_id", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 77 });
+
+    await call({});
+
+    const calls = mocks.deliverServiceMessage.mock.calls;
+    const orientation = calls.find((c: unknown[]) => c[0] === 1 && c[2] === "session_orientation");
+    expect(orientation).toBeDefined();
+    expect((orientation![3] as Record<string, unknown>).announcement_message_id).toBe(77);
   });
 
   // =========================================================================
@@ -678,7 +774,7 @@ describe("session_start tool", () => {
   it("reconnect: first session returns action='reconnected'", async () => {
     mocks.pendingCount.mockReturnValue(0);
     mocks.activeSessionCount.mockReturnValue(0);
-    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", sessionsActive: 1 });
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
     mocks.listSessions.mockReturnValue([]);
 
     const result = parseResult(await call({ reconnect: true }));
@@ -764,7 +860,7 @@ describe("session_start tool", () => {
   it("reconnect: false (default) keeps fresh/joined behavior unchanged", async () => {
     mocks.pendingCount.mockReturnValue(0);
     mocks.activeSessionCount.mockReturnValue(0);
-    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", sessionsActive: 1 });
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
     mocks.listSessions.mockReturnValue([]);
 
     const result = parseResult(await call({}));
@@ -987,6 +1083,449 @@ describe("session_start tool", () => {
     await call({ name: "Worker", reconnect: true });
 
     expect(mocks.createSession).toHaveBeenCalledWith("Worker", "🟩");
+  });
+
+  // =========================================================================
+  // Pin announcement message (task 022)
+  // =========================================================================
+
+  it("pins the announcement message after it is sent for multi-session join", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 1, name: "Primary", createdAt: "2026-03-17" }])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-17" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage
+      .mockResolvedValueOnce({ message_id: 50 })   // approval prompt
+      .mockResolvedValueOnce({ message_id: 77 });  // announcement
+    mocks.createSession.mockReturnValue({ sid: 2, pin: 200002, name: "Worker", color: "🟦", sessionsActive: 2 });
+
+    await call({ name: "Worker" });
+
+    expect(mocks.pinChatMessage).toHaveBeenCalledWith(42, 77, { disable_notification: true });
+  });
+
+  it("stores the announcement message ID via setSessionAnnouncementMessage", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 1, name: "Primary", createdAt: "2026-03-17" }])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-17" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage
+      .mockResolvedValueOnce({ message_id: 50 })
+      .mockResolvedValueOnce({ message_id: 88 });
+    mocks.createSession.mockReturnValue({ sid: 2, pin: 200002, name: "Worker", color: "🟦", sessionsActive: 2 });
+
+    await call({ name: "Worker" });
+
+    expect(mocks.setSessionAnnouncementMessage).toHaveBeenCalledWith(2, 88);
+  });
+
+  it("does not pin if announcement send fails", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 1, name: "Primary", createdAt: "2026-03-17" }])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-17" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage
+      .mockResolvedValueOnce({ message_id: 50 })   // approval prompt
+      .mockRejectedValueOnce(new Error("send failed")); // announcement fails
+    mocks.createSession.mockReturnValue({ sid: 2, pin: 200002, name: "Worker", color: "🟦", sessionsActive: 2 });
+
+    await call({ name: "Worker" });
+
+    expect(mocks.pinChatMessage).not.toHaveBeenCalled();
+    expect(mocks.setSessionAnnouncementMessage).not.toHaveBeenCalled();
+  });
+
+  it("does not pin when first session announcement fails to send", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce(undefined);
+
+    await call({});
+
+    expect(mocks.pinChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("first session announcement is NOT pinned (deferred until second session joins)", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 55 });
+
+    await call({});
+
+    expect(mocks.pinChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("second session retroactively pins first session announcement when sessionsActive === 2", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.createSession.mockReturnValue({ sid: 2, pin: 222222, name: "Worker", color: "🟩", sessionsActive: 2 });
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 1, name: "Primary", createdAt: "2026-03-20" }])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-20" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-20" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage
+      .mockResolvedValueOnce({ message_id: 50 })   // approval prompt
+      .mockResolvedValueOnce({ message_id: 99 });  // new session announcement
+    // SID 1 had its announcement stored (msg 77)
+    mocks.getSessionAnnouncementMessage.mockReturnValue(77);
+
+    await call({ name: "Worker" });
+
+    // First session's announcement (77) retroactively pinned
+    expect(mocks.pinChatMessage).toHaveBeenCalledWith(42, 77, { disable_notification: true });
+    // New session's announcement (99) also pinned
+    expect(mocks.pinChatMessage).toHaveBeenCalledWith(42, 99, { disable_notification: true });
+  });
+
+  it("third+ session does not trigger retroactive pinning", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.createSession.mockReturnValue({ sid: 3, pin: 333333, name: "Third", sessionsActive: 3 });
+    mocks.listSessions
+      .mockReturnValueOnce([
+        { sid: 1, name: "Primary", createdAt: "2026-03-20" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-20" },
+      ])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-20" },
+        { sid: 2, name: "Worker", createdAt: "2026-03-20" },
+        { sid: 3, name: "Third", createdAt: "2026-03-20" },
+      ]);
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+    mocks.sendMessage
+      .mockResolvedValueOnce({ message_id: 50 })   // approval prompt
+      .mockResolvedValueOnce({ message_id: 101 }); // new session announcement
+    mocks.getSessionAnnouncementMessage.mockReturnValue(77);
+
+    await call({ name: "Third" });
+
+    // getSessionAnnouncementMessage should NOT have been called for retroactive pinning
+    // (only the new session's announcement is pinned)
+    expect(mocks.pinChatMessage).toHaveBeenCalledTimes(1);
+    expect(mocks.pinChatMessage).toHaveBeenCalledWith(42, 101, { disable_notification: true });
+  });
+
+  it("first session announcement tracked via setSessionAnnouncementMessage", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 88 });
+
+    await call({});
+
+    expect(mocks.setSessionAnnouncementMessage).toHaveBeenCalledWith(1, 88);
+  });
+
+  // =========================================================================
+  // Reconnect flow — operator re-authorization (task 051)
+  // =========================================================================
+
+  it("NAME_CONFLICT error message includes reconnect: true hint", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+
+    const result = await call({ name: "Overseer" });
+
+    expect(isError(result)).toBe(true);
+    const text = JSON.stringify(result);
+    expect(text).toContain("NAME_CONFLICT");
+    expect(text).toContain("reconnect: true");
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it("reconnect: true + name match → shows simple Approve/Deny dialog, not color picker", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.getSession.mockReturnValue({
+      sid: 1, pin: 123456, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 12345, healthy: false,
+    });
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 400 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq1" } }); });
+    });
+
+    const result = parseResult(await call({ name: "Overseer", reconnect: true }));
+
+    expect(mocks.registerCallbackHook).toHaveBeenCalled();
+    // Approval callback data must be reconnect_yes, not approve_N (color picker)
+    const promptOpts = (mocks.sendMessage.mock.calls[0] as unknown[])[2] as Record<string, unknown>;
+    const keyboard = (promptOpts.reply_markup as Record<string, unknown>)
+      .inline_keyboard as unknown[][];
+    const approveRow = keyboard[0] as Array<Record<string, unknown>>;
+    expect(approveRow.some(b => b.callback_data === "reconnect_yes")).toBe(true);
+    expect(approveRow.some(b => String(b.callback_data).startsWith("approve_"))).toBe(false);
+    // No new session created
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    // Returns the existing SID and PIN
+    expect(result.sid).toBe(1);
+    expect(result.pin).toBe(123456);
+    expect(result.action).toBe("reconnected");
+  });
+
+  it("reconnect: true + approved → drains queue and resets health state", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    const fakeSession = {
+      sid: 1, pin: 999999, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 99999, healthy: false,
+    };
+    mocks.getSession.mockReturnValue(fakeSession);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 401 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq2" } }); });
+    });
+
+    const result = parseResult(await call({ name: "Overseer", reconnect: true }));
+
+    expect(result.pin).toBe(999999);
+    expect(mocks.drainQueue).toHaveBeenCalledWith(1);
+    expect(mocks.setActiveSession).toHaveBeenCalledWith(1);
+    // Health state reset (mutations on the fakeSession object)
+    expect(fakeSession.lastPollAt).toBeUndefined();
+    expect(fakeSession.healthy).toBe(true);
+  });
+
+  it("reconnect: true + operator denies → SESSION_DENIED, no session created", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.sendMessage.mockResolvedValue({ message_id: 402 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_no", qid: "rq3" } }); });
+    });
+
+    const result = await call({ name: "Overseer", reconnect: true });
+
+    expect(isError(result)).toBe(true);
+    expect(JSON.stringify(result)).toContain("SESSION_DENIED");
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("reconnect: true + timeout → SESSION_DENIED", async () => {
+    vi.useFakeTimers();
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.sendMessage.mockResolvedValue({ message_id: 403 });
+    mocks.registerCallbackHook.mockImplementationOnce(() => { /* never fires */ });
+
+    const callPromise = call({ name: "Overseer", reconnect: true });
+    await vi.runAllTimersAsync();
+    const result = await callPromise;
+    vi.useRealTimers();
+
+    expect(isError(result)).toBe(true);
+    expect(JSON.stringify(result)).toContain("SESSION_DENIED");
+    expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it("reconnect: true + single session approved → sends session_orientation with reconnect text", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.getSession.mockReturnValue({
+      sid: 1, pin: 111111, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 100, healthy: false,
+    });
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 404 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq5" } }); });
+    });
+
+    await call({ name: "Overseer", reconnect: true });
+
+    const calls = mocks.deliverServiceMessage.mock.calls;
+    const orientation = calls.find((c: unknown[]) => c[0] === 1 && c[2] === "session_orientation");
+    expect(orientation).toBeDefined();
+    expect(String(orientation![1])).toContain("Reconnect authorized");
+    expect(String(orientation![1])).toContain("SID 1");
+  });
+
+  it("reconnect: true + multi-session approved → sends session_joined to fellows", async () => {
+    mocks.listSessions.mockReturnValue([
+      { sid: 1, name: "Overseer", createdAt: "2026-03-17" },
+      { sid: 2, name: "Worker", createdAt: "2026-03-17" },
+    ]);
+    mocks.getSession.mockReturnValue({
+      sid: 1, pin: 111111, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 100, healthy: false,
+    });
+    mocks.getGovernorSid.mockReturnValue(2);
+    mocks.activeSessionCount.mockReturnValue(2);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 405 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq6" } }); });
+    });
+
+    await call({ name: "Overseer", reconnect: true });
+
+    const calls = mocks.deliverServiceMessage.mock.calls;
+    const toFellow = calls.find((c: unknown[]) => c[0] === 2 && c[2] === "session_joined");
+    expect(toFellow).toBeDefined();
+    expect(String(toFellow![1])).toContain("reconnected");
+    expect((toFellow![3] as Record<string, unknown>).reconnect).toBe(true);
+
+    const toSelf = calls.find((c: unknown[]) => c[0] === 1 && c[2] === "session_orientation");
+    expect(toSelf).toBeDefined();
+    expect(String(toSelf![1])).toContain("Reconnect authorized");
+  });
+
+  it("reconnect: true + denial edits dialog to show denied (not deleted)", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.sendMessage.mockResolvedValue({ message_id: 406 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_no", qid: "rq7" } }); });
+    });
+
+    await call({ name: "Overseer", reconnect: true });
+
+    expect(mocks.editMessageText).toHaveBeenCalledWith(
+      42,
+      406,
+      expect.stringContaining("Overseer"),
+      expect.any(Object),
+    );
+    expect(mocks.deleteMessage).not.toHaveBeenCalledWith(42, 406);
+  });
+
+  it("reconnect: true + name no-match → falls through to normal new session flow", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.listSessions
+      .mockReturnValueOnce([{ sid: 1, name: "Primary", createdAt: "2026-03-17" }])
+      .mockReturnValue([
+        { sid: 1, name: "Primary", createdAt: "2026-03-17" },
+        { sid: 2, name: "Overseer", createdAt: "2026-03-17" },
+      ]);
+    mocks.createSession.mockReturnValue({ sid: 2, pin: 222222, name: "Overseer", sessionsActive: 2 });
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 50 });
+    // Color-picker approval
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "approve_0", qid: "q1" } }); });
+    });
+
+    const result = parseResult(await call({ name: "Overseer", reconnect: true }));
+
+    // No existing session named "Overseer" in first listSessions call → new session
+    expect(mocks.createSession).toHaveBeenCalled();
+    expect(result.sid).toBe(2);
+    expect(result.action).toBe("reconnected");
+  });
+
+  // =========================================================================
+  // Lazy poller lifecycle (task 055)
+  // =========================================================================
+
+  it("starts poller when first session is created and poller is idle", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.isPollerRunning.mockReturnValue(false);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+
+    await call({});
+
+    expect(mocks.startPoller).toHaveBeenCalledOnce();
+  });
+
+  it("does not start poller when it is already running", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.isPollerRunning.mockReturnValue(true);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+
+    await call({});
+
+    expect(mocks.startPoller).not.toHaveBeenCalled();
+  });
+
+  // =========================================================================
+  // instructions field — persistence & recovery hints (task 056)
+  // =========================================================================
+
+  it("fresh session response includes instructions field", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+
+    const result = parseResult(await call({}));
+
+    expect(typeof result.instructions).toBe("string");
+    expect(result.instructions).toBeTruthy();
+  });
+
+  it("fresh session instructions mention session memory and SID", async () => {
+    mocks.pendingCount.mockReturnValue(0);
+    mocks.activeSessionCount.mockReturnValue(0);
+    mocks.createSession.mockReturnValue({ sid: 1, pin: 111111, name: "Primary", color: "🟦", sessionsActive: 1 });
+
+    const result = parseResult(await call({}));
+
+    const instructions = result.instructions as string;
+    expect(instructions).toContain("session memory");
+    expect(instructions).toContain("SID");
+  });
+
+  it("reconnect response (name match + approved) includes instructions field", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.getSession.mockReturnValue({
+      sid: 1, pin: 123456, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 12345, healthy: false,
+    });
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 500 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq10" } }); });
+    });
+
+    const result = parseResult(await call({ name: "Overseer", reconnect: true }));
+
+    expect(typeof result.instructions).toBe("string");
+    expect(result.instructions).toBeTruthy();
+  });
+
+  it("reconnect instructions mention SID and session memory", async () => {
+    mocks.listSessions.mockReturnValue([{ sid: 1, name: "Overseer", createdAt: "2026-03-17" }]);
+    mocks.getSession.mockReturnValue({
+      sid: 1, pin: 123456, name: "Overseer", color: "🟦",
+      createdAt: "2026-03-17", lastPollAt: 12345, healthy: false,
+    });
+    mocks.activeSessionCount.mockReturnValue(1);
+    mocks.sendMessage.mockResolvedValueOnce({ message_id: 501 });
+    mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+      void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq11" } }); });
+    });
+
+    const result = parseResult(await call({ name: "Overseer", reconnect: true }));
+
+    const instructions = result.instructions as string;
+    expect(instructions).toContain("SID");
+    expect(instructions).toContain("session memory");
   });
 });
 

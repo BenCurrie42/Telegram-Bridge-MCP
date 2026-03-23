@@ -7,7 +7,7 @@ import { createServer } from "./server.js";
 import { getSecurityConfig, getApi, resolveChat, installOutboundProxy, sendServiceMessage } from "./telegram.js";
 import { clearCommandsOnShutdown } from "./shutdown.js";
 import { BUILT_IN_COMMANDS, applySessionLogConfig, doTimelineDump } from "./built-in-commands.js";
-import { startPoller, stopPoller, drainPendingUpdates, waitForPollerExit } from "./poller.js";
+import { stopPoller, drainPendingUpdates, waitForPollerExit } from "./poller.js";
 import { startHealthCheck } from "./health-check.js";
 import { setAuthHook } from "./session-gate.js";
 import { touchSession } from "./session-manager.js";
@@ -15,6 +15,7 @@ import { createOutboundProxy } from "./outbound-proxy.js";
 import { loadConfig, getSessionLogMode, sessionLogLabel, isDebugConfig } from "./config.js";
 import { timelineSize } from "./message-store.js";
 import { initDebugLog } from "./debug-log.js";
+import { cleanupStalePins } from "./startup-pin-cleanup.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf-8")) as { name: string; version: string };
@@ -141,12 +142,12 @@ void (async () => {
   } catch { /* ignore */ }
 })();
 
-startPoller();
-process.stderr.write("[info] background poller started\n");
-
 startHealthCheck();
 setAuthHook(touchSession);
 process.stderr.write("[info] health check started\n");
+
+// Best-effort: unpin stale session announcement messages from a prior crashed run
+void cleanupStalePins().catch(() => {});
 
 // Best-effort startup notification — bypasses proxy (operational, not agent content)
 const logStatus = sessionLogLabel();
