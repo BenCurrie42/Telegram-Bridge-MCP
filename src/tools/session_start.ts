@@ -1,15 +1,18 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { getApi, toResult, toError, resolveChat } from "../telegram.js";
+import { getApi, toResult, toError, resolveChat, sendServiceMessage } from "../telegram.js";
 import { markdownToV2 } from "../markdown.js";
 import type { TimelineEvent } from "../message-store.js";
-import { dequeue, registerCallbackHook, clearCallbackHook } from "../message-store.js";
+import { dequeue, registerCallbackHook, clearCallbackHook, replaceSessionCallbackHooks } from "../message-store.js";
 import { createSession, closeSession, setActiveSession, listSessions, activeSessionCount, getSession, getAvailableColors, COLOR_PALETTE, setSessionAnnouncementMessage, getSessionAnnouncementMessage } from "../session-manager.js";
 import { createSessionQueue, removeSessionQueue, deliverServiceMessage, trackMessageOwner, drainQueue } from "../session-queue.js";
 import { setGovernorSid, getGovernorSid } from "../routing-mode.js";
 import { runInSessionContext } from "../session-context.js";
 import { refreshGovernorCommand } from "../built-in-commands.js";
 import { startPoller, isPollerRunning } from "../poller.js";
+import { clearSessionReminders } from "../reminder-state.js";
+import { revokeAllForSession } from "../dm-permissions.js";
+import { isSingleSessionMode } from "../config.js";
 
 const APPROVAL_TIMEOUT_MS = 60_000;
 const APPROVAL_NO = "approve_no";
@@ -140,6 +143,32 @@ async function requestReconnectApproval(chatId: number, name: string): Promise<b
   return approved;
 }
 
+/**
+ * Reap a session during single-session takeover: remove it and clean up its
+ * resources. Lighter than close_session's full teardown — takeover collapses
+ * to a single session, so there is no governor succession or fellow-session
+ * notification to do. Best-effort; safe to call on a ghost left behind by an
+ * agent that crashed without calling close_session.
+ */
+function reapSession(sid: number, chatId: number): void {
+  const info = getSession(sid);
+  const name = info?.name || `Session ${sid}`;
+  const announcementMsgId = getSessionAnnouncementMessage(sid);
+  if (!closeSession(sid)) return;
+  removeSessionQueue(sid);
+  clearSessionReminders(sid);
+  revokeAllForSession(sid);
+  // Ack any pending button presses on this session's messages so they don't dangle.
+  replaceSessionCallbackHooks(sid, (evt: TimelineEvent) => {
+    const qid = evt.content.qid;
+    if (qid) void getApi().answerCallbackQuery(qid, { text: "Session closed" }).catch(() => {});
+  });
+  if (announcementMsgId !== undefined) {
+    void getApi().unpinChatMessage(chatId, announcementMsgId).catch(() => {});
+  }
+  void sendServiceMessage(`🤖 ${name} cleared (single-session takeover).`).catch(() => {});
+}
+
 const DESCRIPTION =
   "Call once at the start of every session. Creates a session " +
   "with a unique ID and PIN, and auto-drains any pending messages " +
@@ -188,6 +217,17 @@ export function register(server: McpServer) {
     async ({ name, reconnect, color }) => {
       const chatId = resolveChat();
       if (typeof chatId !== "number") return toError(chatId);
+
+      // Single-session takeover: a fresh (non-reconnect) connection reaps any
+      // pre-existing session — including a ghost left by a crashed agent that
+      // never called close_session — so the connecting agent gets a clean,
+      // sole session with no governor election. Reconnect is exempt: it resumes
+      // an existing session by name.
+      if (isSingleSessionMode() && !reconnect) {
+        const existing = listSessions();
+        for (const s of existing) reapSession(s.sid, chatId);
+        if (existing.length > 0) setGovernorSid(0);
+      }
 
       const isFirstSession = activeSessionCount() === 0;
 

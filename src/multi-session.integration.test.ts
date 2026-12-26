@@ -709,19 +709,22 @@ describe("multi-session integration", () => {
       expect(got2).toHaveLength(4);
     });
 
-    it("governor fallback broadcasts when governor queue is missing", () => {
+    it("self-heals to the lowest live session when the stored governor is gone", () => {
       const s1 = setupSession("A");
       const s2 = setupSession("B");
 
-      // Set governor to SID 99 which has no queue
+      // Stored governor points at SID 99, which is not a live session (e.g. it
+      // disconnected uncleanly and was reaped).
       setGovernorSid(99);
 
       const event = makeEvent();
       routeToSession(event);
 
-      // Falls back to broadcast
+      // Cascades to the lowest-SID live session (s1) — NOT a broadcast storm.
       expect(drain(s1.sid)).toEqual([event]);
-      expect(drain(s2.sid)).toEqual([event]);
+      expect(drain(s2.sid)).toHaveLength(0);
+      // The cascade is persisted so subsequent routing is stable.
+      expect(getGovernorSid()).toBe(s1.sid);
     });
   });
 
@@ -783,11 +786,12 @@ describe("multi-session integration", () => {
       expect(drain(s3.sid)).toHaveLength(0);
     });
 
-    it("broadcast (fallback) delivers to all sessions", () => {
+    it("broadcast (fallback) delivers to all sessions when no governor is set", () => {
       const s1 = setupSession("A");
       const s2 = setupSession("B");
-      // Governor with missing SID triggers fallback broadcast
-      setGovernorSid(999);
+      // No governor at all (0) — the genuine broadcast fallback path. A stale
+      // non-zero governor SID would instead self-heal to a live session.
+      setGovernorSid(0);
 
       const event = makeEvent();
       routeToSession(event);

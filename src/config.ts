@@ -23,6 +23,7 @@ interface McpConfig {
   defaultVoice?: string;
   voices?: VoiceEntry[];
   debug?: boolean;
+  singleSession?: boolean;
 }
 
 export interface VoiceEntry {
@@ -112,6 +113,26 @@ export function sessionLogLabel(): string {
 /** Whether debug logging is enabled (config file or env var fallback). */
 export function isDebugConfig(): boolean {
   return _config.debug === true || !!process.env["TELEGRAM_MCP_DEBUG"];
+}
+
+// ---------------------------------------------------------------------------
+// Single-session mode
+// ---------------------------------------------------------------------------
+
+/**
+ * Single-session mode: a fresh (non-reconnect) `session_start` takes over by
+ * reaping any pre-existing session — including a ghost left behind by an agent
+ * that crashed without calling `close_session`. The connecting agent always
+ * gets a clean, sole session that owns everything until it is explicitly
+ * released (`close_session` / `/exit`), with no governor election. Intended
+ * for operators who only ever run one agent on Telegram at a time.
+ *
+ * Enabled via `mcp-config.json` (`"singleSession": true`) or the
+ * `TELEGRAM_SINGLE_SESSION` env var. Default off — multi-agent orchestration is
+ * preserved unless explicitly opted out of.
+ */
+export function isSingleSessionMode(): boolean {
+  return _config.singleSession === true || !!process.env["TELEGRAM_SINGLE_SESSION"];
 }
 
 // ---------------------------------------------------------------------------

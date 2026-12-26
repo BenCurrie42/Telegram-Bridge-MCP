@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
+import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createMockServer, parseResult, isError, type ToolHandler } from "./test-utils.js";
 
 const mocks = vi.hoisted(() => ({
@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   resolveChat: vi.fn(() => 42 as number),
   registerCallbackHook: vi.fn(),
   clearCallbackHook: vi.fn(),
+  replaceSessionCallbackHooks: vi.fn(),
+  unpinChatMessage: vi.fn().mockResolvedValue(undefined),
   startPoller: vi.fn(),
   isPollerRunning: vi.fn().mockReturnValue(false),
 }));
@@ -40,8 +42,10 @@ vi.mock("../telegram.js", async (importActual) => {
       deleteMessage: mocks.deleteMessage,
       answerCallbackQuery: mocks.answerCallbackQuery,
       pinChatMessage: mocks.pinChatMessage,
+      unpinChatMessage: mocks.unpinChatMessage,
     }),
     resolveChat: () => mocks.resolveChat(),
+    sendServiceMessage: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -51,6 +55,7 @@ vi.mock("../message-store.js", () => ({
   dequeue: mocks.dequeue,
   registerCallbackHook: mocks.registerCallbackHook,
   clearCallbackHook: mocks.clearCallbackHook,
+  replaceSessionCallbackHooks: mocks.replaceSessionCallbackHooks,
 }));
 
 vi.mock("../session-manager.js", () => ({
@@ -1526,6 +1531,65 @@ describe("session_start tool", () => {
     const instructions = result.instructions as string;
     expect(instructions).toContain("SID");
     expect(instructions).toContain("session memory");
+  });
+
+  describe("single-session takeover (TELEGRAM_SINGLE_SESSION)", () => {
+    afterEach(() => {
+      delete process.env.TELEGRAM_SINGLE_SESSION;
+    });
+
+    it("reaps a pre-existing ghost session on a fresh connect", async () => {
+      process.env.TELEGRAM_SINGLE_SESSION = "1";
+      // A ghost left by a crashed agent is still registered.
+      mocks.listSessions.mockReturnValue([
+        { sid: 7, name: "Primary", color: "🟦", createdAt: "x" },
+      ]);
+      mocks.getSession.mockReturnValue({
+        sid: 7, pin: 999999, name: "Primary", color: "🟦",
+        createdAt: "x", lastPollAt: undefined, healthy: true,
+      });
+      mocks.closeSession.mockReturnValue(true);
+      // After the reap the new session is the only one.
+      mocks.activeSessionCount.mockReturnValue(0);
+      mocks.createSession.mockReturnValue({
+        sid: 8, pin: 222222, name: "Worker", color: "🟩", sessionsActive: 1,
+      });
+
+      const res = parseResult(await call({ name: "Worker", reconnect: false, color: "🟩" }));
+
+      // Ghost was torn down...
+      expect(mocks.closeSession).toHaveBeenCalledWith(7);
+      expect(mocks.replaceSessionCallbackHooks).toHaveBeenCalledWith(7, expect.any(Function));
+      // ...governor collapsed to single-session...
+      expect(mocks.setGovernorSid).toHaveBeenCalledWith(0);
+      // ...and the connecting agent got a clean sole session (no approval gate).
+      expect(res.sid).toBe(8);
+      expect(res.action).toBe("fresh");
+    });
+
+    it("does NOT reap on reconnect — it resumes the existing session", async () => {
+      process.env.TELEGRAM_SINGLE_SESSION = "1";
+      mocks.listSessions.mockReturnValue([
+        { sid: 7, name: "Primary", color: "🟦", createdAt: "x" },
+      ]);
+      mocks.getSession.mockReturnValue({
+        sid: 7, pin: 999999, name: "Primary", color: "🟦",
+        createdAt: "x", lastPollAt: 1, healthy: true,
+      });
+      mocks.activeSessionCount.mockReturnValue(1);
+      // Operator approves the reconnect dialog.
+      mocks.sendMessage.mockResolvedValueOnce({ message_id: 601 });
+      mocks.registerCallbackHook.mockImplementationOnce((_id: number, fn: (evt: unknown) => void) => {
+        void Promise.resolve().then(() => { fn({ content: { data: "reconnect_yes", qid: "rq7" } }); });
+      });
+
+      const res = parseResult(await call({ name: "Primary", reconnect: true }));
+
+      // No teardown happened — the same SID is returned.
+      expect(mocks.closeSession).not.toHaveBeenCalled();
+      expect(res.sid).toBe(7);
+      expect(res.action).toBe("reconnected");
+    });
   });
 });
 

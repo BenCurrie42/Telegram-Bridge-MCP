@@ -161,6 +161,19 @@ export function isHealthy(sid: number): boolean {
 }
 
 /**
+ * SIDs of all registered sessions, sorted ascending. The governor derivation
+ * uses this to cascade ONLY when the stored governor SID is no longer present
+ * (the session was explicitly closed, or reaped on a fresh single-session
+ * takeover). A registered session is never demoted by inactivity or health —
+ * an agent doing long local work between polls keeps its governor seat. This
+ * is deliberate: the operator's connected session must stay primary "no matter
+ * what" until it is explicitly released.
+ */
+export function listSessionSids(): number[] {
+  return [..._sessions.keys()].sort((a, b) => a - b);
+}
+
+/**
  * Return sessions whose last poll was older than `thresholdMs` ago.
  * Sessions that have never polled (lastPollAt === undefined) are excluded —
  * they may legitimately be starting up.

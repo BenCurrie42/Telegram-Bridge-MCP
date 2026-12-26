@@ -180,11 +180,12 @@ describe("built-in-commands", () => {
 
   // -- BUILT_IN_COMMANDS constant ------------------------------------------
 
-  it("exports /session, /voice, /version, and /shutdown command metadata", () => {
+  it("exports /session, /voice, /version, /stop, and /shutdown command metadata", () => {
     expect(BUILT_IN_COMMANDS).toEqual([
       { command: "session", description: "Session recording controls" },
       { command: "voice", description: "Change the TTS voice" },
       { command: "version", description: "Show server version and build info" },
+      { command: "stop", description: "Exit the Telegram loop and return to terminal" },
       { command: "shutdown", description: "Shut down the MCP server" },
     ]);
   });

@@ -12,7 +12,7 @@
 import type { Update } from "grammy/types";
 import {
   getApi, getOffset, advanceOffset, filterAllowedUpdates,
-  DEFAULT_ALLOWED_UPDATES, trySetMessageReaction,
+  DEFAULT_ALLOWED_UPDATES, trySetMessageReaction, sendServiceMessage,
   type ReactionEmoji,
 } from "./telegram.js";
 import { handleIfBuiltIn } from "./built-in-commands.js";
@@ -42,6 +42,7 @@ let _loopPromise: Promise<void> | null = null;
 export function startPoller(): void {
   if (_running) return;
   _running = true;
+  _fatalNotified = false;
   _loopPromise = _pollLoop();
 }
 
@@ -69,6 +70,17 @@ const FATAL_STATUS_CODES = new Set([401, 403]);
 
 /** Default backoff on transient errors (ms). */
 const DEFAULT_BACKOFF_MS = 5000;
+
+/**
+ * Backoff after a fatal (401/403) error. We no longer stop the poller
+ * permanently on these: a transient auth blip would otherwise wedge every
+ * dequeue_update forever with no signal. Instead we notify the operator once
+ * and keep retrying slowly so a recoverable blip self-heals.
+ */
+const FATAL_BACKOFF_MS = 60_000;
+
+/** Whether the operator has already been notified of the current fatal state. */
+let _fatalNotified = false;
 
 /** Extract an HTTP status from various error shapes. */
 function getErrorStatus(err: unknown): number | undefined {
@@ -137,6 +149,12 @@ async function _pollLoop(): Promise<void> {
 
       // Advance offset AFTER processing so failed updates aren't lost
       advanceOffset(updates);
+
+      // A successful poll clears any prior fatal state — tell the operator it recovered.
+      if (_fatalNotified) {
+        _fatalNotified = false;
+        void sendServiceMessage("✅ Telegram polling recovered.").catch(() => {});
+      }
     } catch (err) {
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- _running is mutated externally by stopPoller()
       if (!_running) break;
@@ -144,13 +162,22 @@ async function _pollLoop(): Promise<void> {
       const status = getErrorStatus(err);
       const msg = err instanceof Error ? err.message : String(err);
 
-      // Fatal: token revoked or bot blocked — stop immediately
+      // Fatal: token revoked or bot blocked. Notify the operator once, then
+      // keep retrying on a long backoff rather than wedging silently — a
+      // transient 401/403 will recover on the next attempt.
       if (status !== undefined && FATAL_STATUS_CODES.has(status)) {
         process.stderr.write(
-          `[poller] fatal error (${status}): ${msg} — stopping poller\n`,
+          `[poller] fatal error (${status}): ${msg} — retrying in ${FATAL_BACKOFF_MS / 1000}s\n`,
         );
-        _running = false;
-        break;
+        if (!_fatalNotified) {
+          _fatalNotified = true;
+          void sendServiceMessage(
+            `🛑 Telegram polling failed (${status}). The bot token may be revoked or the bot blocked. ` +
+            `Retrying every ${FATAL_BACKOFF_MS / 1000}s — messages will not arrive until this clears.`,
+          ).catch(() => {});
+        }
+        await new Promise<void>((r) => setTimeout(r, FATAL_BACKOFF_MS));
+        continue;
       }
 
       // Rate-limited: respect retry_after

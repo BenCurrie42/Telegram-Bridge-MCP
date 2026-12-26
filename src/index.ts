@@ -90,33 +90,73 @@ if (httpPort) {
   type ActiveSession = { transport: InstanceType<typeof StreamableHTTPServerTransport> };
   const sessions = new Map<string, ActiveSession>();
 
-  _httpServer = createHttpServer(async (req, res) => {
-    if (req.url !== "/mcp") {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-    const existing = sessionId ? sessions.get(sessionId) : undefined;
-    if (existing) {
-      await existing.transport.handleRequest(req, res);
-      return;
-    }
-    // New connection — create a dedicated McpServer + transport pair.
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (sid) => {
-        sessions.set(sid, { transport });
-        process.stderr.write(`[http] session initialized: ${sid} (total: ${sessions.size})\n`);
-      },
-      onsessionclosed: (sid) => {
-        sessions.delete(sid);
-        process.stderr.write(`[http] session closed: ${sid} (total: ${sessions.size})\n`);
-      },
+  _httpServer = createHttpServer((req, res) => {
+    // Each request runs in its own try/catch so a throw inside the SDK transport
+    // (or createServer) surfaces as a 500 instead of an unhandledRejection that
+    // crashes the whole process and drops every active session.
+    void (async () => {
+      if (req.url !== "/mcp") {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const sessionId = req.headers["mcp-session-id"] as string | undefined;
+      const existing = sessionId ? sessions.get(sessionId) : undefined;
+      if (existing) {
+        await existing.transport.handleRequest(req, res);
+        return;
+      }
+      // New connection — create a dedicated McpServer + transport pair.
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (sid) => {
+          sessions.set(sid, { transport });
+          process.stderr.write(`[http] session initialized: ${sid} (total: ${sessions.size})\n`);
+        },
+        onsessionclosed: (sid) => {
+          sessions.delete(sid);
+          process.stderr.write(`[http] session closed: ${sid} (total: ${sessions.size})\n`);
+        },
+      });
+      const mcpServer = createServer();
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res);
+    })().catch((err: unknown) => {
+      process.stderr.write(`[http] request handler error: ${String(err)}\n`);
+      if (!res.headersSent) {
+        res.writeHead(500);
+        res.end("Internal error");
+      } else {
+        res.end();
+      }
     });
-    const mcpServer = createServer();
-    await mcpServer.connect(transport);
-    await transport.handleRequest(req, res);
+  });
+
+  // The streamable-HTTP transport holds a long-lived SSE GET open for the
+  // duration of a session. Node's default requestTimeout (300s) would abort
+  // that stream every 5 minutes, forcing the client to reconnect with a fresh
+  // session id — the periodic "lost connection" symptom. Disable it. Safe
+  // because the server only binds to 127.0.0.1 (no untrusted clients).
+  _httpServer.requestTimeout = 0;
+  _httpServer.headersTimeout = 0;
+  _httpServer.keepAliveTimeout = 0;
+
+  // Listen errors (e.g. EADDRINUSE when a previous instance still holds the
+  // port) are emitted on the server object. Without a handler Node throws an
+  // uncaught exception and crashes; here we log and exit non-zero so launchd
+  // restarts after its throttle interval instead of tight-looping.
+  _httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    process.stderr.write(`[http] server error: ${err.code ?? ""} ${err.message}\n`);
+    if (err.code === "EADDRINUSE") {
+      process.stderr.write(`[http] port ${httpPort} already in use — another instance is running. Exiting.\n`);
+      process.exit(1);
+    }
+  });
+
+  // Malformed client connections emit 'clientError'. Destroy the socket rather
+  // than letting an unhandled socket error bubble up and crash the process.
+  _httpServer.on("clientError", (_err, socket) => {
+    if (!socket.destroyed) socket.destroy();
   });
 
   _httpServer.listen(httpPort, "127.0.0.1", () => {

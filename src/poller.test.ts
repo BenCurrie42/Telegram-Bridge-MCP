@@ -29,6 +29,7 @@ vi.mock("./telegram.js", async (importActual) => {
     advanceOffset: mocks.advanceOffset,
     filterAllowedUpdates: mocks.filterAllowedUpdates,
     trySetMessageReaction: mocks.trySetMessageReaction,
+    sendServiceMessage: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -522,10 +523,10 @@ describe("poller", () => {
     });
   });
 
-  // -- Issue #8 — fatal errors should stop the poller -----------------------
+  // -- Issue #8 — fatal errors notify and retry, never wedge silently -------
 
   describe("fatal error classification (#8)", () => {
-    it("stops polling on 401 Unauthorized", async () => {
+    it("keeps polling on 401 Unauthorized and retries after a long backoff", async () => {
       const err = Object.assign(
         new Error("Unauthorized"),
         { status: 401 },
@@ -538,16 +539,26 @@ describe("poller", () => {
       startPoller();
       await vi.advanceTimersByTimeAsync(0);
 
-      // Poller should have stopped itself — fatal error
-      expect(isPollerRunning()).toBe(false);
+      // Poller stays alive — a transient 401 must be able to recover.
+      expect(isPollerRunning()).toBe(true);
       expect(stderrSpy).toHaveBeenCalledWith(
         expect.stringContaining("fatal"),
       );
+      expect(mocks.getUpdates).toHaveBeenCalledTimes(1);
 
+      // Does not retry within the transient (5s) window — waits the long backoff.
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mocks.getUpdates).toHaveBeenCalledTimes(1);
+
+      // Retries after the 60s fatal backoff.
+      await vi.advanceTimersByTimeAsync(55_000);
+      expect(mocks.getUpdates).toHaveBeenCalledTimes(2);
+
+      stopPoller();
       stderrSpy.mockRestore();
     });
 
-    it("stops polling on 403 Forbidden", async () => {
+    it("keeps polling on 403 Forbidden", async () => {
       const err = Object.assign(
         new Error("Forbidden"),
         { status: 403 },
@@ -560,7 +571,8 @@ describe("poller", () => {
       startPoller();
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(isPollerRunning()).toBe(false);
+      expect(isPollerRunning()).toBe(true);
+      stopPoller();
       stderrSpy.mockRestore();
     });
 
